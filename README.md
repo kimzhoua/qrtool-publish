@@ -1,4 +1,4 @@
-# 二维码工具箱（com.example.qrtool）
+# 条码扫描（com.example.qrtool）
 
 纯本地工具：生成二维码、相机扫码、从图片识别二维码。不上传任何内容。
 
