@@ -26,10 +26,14 @@ LIBS=$(ls libs/*.jar 2>/dev/null | tr '\n' ':' || true)
   "$OUT/compiled/res.zip"
 
 find src "$OUT/gen" -name "*.java" > "$OUT/sources.txt"
-javac -source 8 -target 8 -encoding UTF-8 \
+if ! javac -source 8 -target 8 -encoding UTF-8 \
   -classpath "$PLATFORM:$LIBS" \
   -d "$OUT/classes" \
-  @"$OUT/sources.txt" 2>&1 | grep -v "bootstrap class path" || true
+  @"$OUT/sources.txt" > "$OUT/javac.log" 2>&1; then
+  grep -v "bootstrap class path" "$OUT/javac.log" || true
+  echo "javac 编译失败"; exit 1
+fi
+grep -v "bootstrap class path" "$OUT/javac.log" | grep -v "^Note:" || true
 
 "$BT/d8" --lib "$PLATFORM" --min-api 24 --output "$OUT/dex" \
   $(find "$OUT/classes" -name "*.class") libs/*.jar

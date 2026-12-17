@@ -4,13 +4,17 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.hardware.Camera;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.Surface;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -18,30 +22,55 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
+import com.google.zxing.BarcodeFormat;
 import com.google.zxing.BinaryBitmap;
-import com.google.zxing.MultiFormatReader;
+import com.google.zxing.DecodeHintType;
+import com.google.zxing.LuminanceSource;
 import com.google.zxing.PlanarYUVLuminanceSource;
 import com.google.zxing.Result;
+import com.google.zxing.ResultPoint;
+import com.google.zxing.common.GlobalHistogramBinarizer;
 import com.google.zxing.common.HybridBinarizer;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** 相机扫码页：Camera1 预览 + 逐帧解码 */
+/**
+ * 相机扫码页：Camera1 预览 + 逐帧解码。
+ *
+ * 设备铭牌上那种很细的密集一维码，整幅帧基本认不出来（实测），必须切成横条、
+ * 有的还要放大才认得出，所以这里做两级扫描：
+ *   · 快扫：整幅帧（二维码多码 + 一维码整幅一遍），反应快；
+ *   · 加强扫：把画面切 12 条横带，1 倍与 2 倍（双线性放大）各扫一遍，认不出时零星触发。
+ * 一帧里认出多个码时冻结画面、把每个码框出来，点哪个就取哪个。
+ */
 public class ScanActivity extends Activity
         implements SurfaceHolder.Callback, Camera.PreviewCallback {
+
+    private static final int MODE_QR = 0;
+    private static final int MODE_1D = 1;
+    private static final int MODE_BOTH = 2;
 
     private SurfaceView previewView;
     private Camera camera;
     private TextView hintView;
+    private TextView torchBtn;
+    private FrameLayout pickLayer;
+
     private volatile boolean decoding = false;
     private volatile boolean finished = false;
-    private volatile String lastFormat = "";
     private volatile boolean hasFrame = false;
-    private String mode = "qr";
+    private int scanMode = MODE_BOTH;
+    private String mode = "both";
 
-    private int dp(int v) {
+    private int previewWidth = 0;
+    private int previewHeight = 0;
+    private long nextFastAt = 0;
+    private long nextHeavyAt = 0;
+
+    private int dp(float v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
                 getResources().getDisplayMetrics());
     }
@@ -65,17 +94,23 @@ public class ScanActivity extends Activity
         container.addView(previewView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         previewView.getHolder().addCallback(this);
+        previewView.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                // 点画面就在该点对焦：密集码很吃对焦
+                if (e.getAction() == MotionEvent.ACTION_UP) focusAtTouch(e.getX(), e.getY());
+                return true;
+            }
+        });
 
-        hintView = new TextView(this);
         mode = getIntent().getStringExtra("mode");
         if (mode == null || mode.length() == 0) mode = "both";
-        if ("barcode".equals(mode)) {
-            hintView.setText("把条形码横放进取景框，自动识别");
-        } else if ("qr".equals(mode)) {
-            hintView.setText("把二维码放进取景框，自动识别");
-        } else {
-            hintView.setText("二维码或条形码放进取景框即可");
-        }
+        if ("barcode".equals(mode)) scanMode = MODE_1D;
+        else if ("qr".equals(mode)) scanMode = MODE_QR;
+        else scanMode = MODE_BOTH;
+
+        hintView = new TextView(this);
+        hintView.setText(defaultHint());
         hintView.setTextColor(Color.WHITE);
         hintView.setTextSize(14);
         hintView.setGravity(Gravity.CENTER);
@@ -87,31 +122,136 @@ public class ScanActivity extends Activity
         hp.topMargin = dp(28);
         container.addView(hintView, hp);
 
-        TextView close = new TextView(this);
-        close.setText("关闭");
-        close.setTextColor(Color.WHITE);
-        close.setTextSize(15);
-        close.setGravity(Gravity.CENTER);
-        close.setBackgroundColor(0x66000000);
-        close.setPadding(dp(18), dp(10), dp(18), dp(10));
-        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        cp.bottomMargin = dp(32);
-        close.setLayoutParams(cp);
+        android.widget.LinearLayout bar = new android.widget.LinearLayout(this);
+        bar.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp.gravity = Gravity.BOTTOM;
+        bp.bottomMargin = dp(30);
+        bp.leftMargin = dp(14);
+        bp.rightMargin = dp(14);
+
+        TextView close = pill("关闭", 0x88000000);
         close.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 finish();
             }
         });
-        container.addView(close);
+        bar.addView(close, weightLp(1f));
+
+        TextView shoot = pill("拍照识别", 0xCC000000);
+        shoot.setContentDescription("用系统相机拍一张再识别，太细的条码用它更稳");
+        shoot.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                releaseCamera();
+                takePhotoFallback();
+            }
+        });
+        android.widget.LinearLayout.LayoutParams slp = weightLp(1.5f);
+        slp.leftMargin = dp(8);
+        slp.rightMargin = dp(8);
+        bar.addView(shoot, slp);
+
+        torchBtn = pill("手电筒", 0x88000000);
+        torchBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleTorch();
+            }
+        });
+        bar.addView(torchBtn, weightLp(1f));
+
+        container.addView(bar, bp);
+
+        pickLayer = new FrameLayout(this);
+        pickLayer.setVisibility(View.GONE);
+        container.addView(pickLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(container);
 
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, 10);
         }
+    }
+
+    private String defaultHint() {
+        if (scanMode == MODE_1D) return "条形码横着放进取景框，认不出就靠近一点";
+        if (scanMode == MODE_QR) return "把二维码放进取景框，自动识别";
+        return "二维码或条形码放进取景框即可";
+    }
+
+    private TextView pill(String text, int bg) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(13);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(10), dp(11), dp(10), dp(11));
+        t.setBackgroundColor(bg);
+        return t;
+    }
+
+    private android.widget.LinearLayout.LayoutParams weightLp(float w) {
+        return new android.widget.LinearLayout.LayoutParams(0, dp(44), w);
+    }
+
+    private void focusAtTouch(float vx, float vy) {
+        if (camera == null) return;
+        try {
+            Camera.Parameters p = camera.getParameters();
+            if (p.getMaxNumFocusAreas() <= 0) {
+                camera.autoFocus(null);
+                return;
+            }
+            int viewW = previewView.getWidth();
+            int viewH = previewView.getHeight();
+            if (viewW <= 0 || viewH <= 0) return;
+            int cx = (int) ((vx / viewW) * 2000 - 1000);
+            int cy = (int) ((vy / viewH) * 2000 - 1000);
+            cx = Math.max(-1000, Math.min(1000, cx));
+            cy = Math.max(-1000, Math.min(1000, cy));
+            android.graphics.Rect area = new android.graphics.Rect(cx - 220, cy - 220, cx + 220, cy + 220);
+            List<Camera.Area> areas = new ArrayList<>();
+            areas.add(new Camera.Area(area, 1000));
+            p.setFocusAreas(areas);
+            p.setMeteringAreas(areas);
+            camera.setParameters(p);
+            camera.autoFocus(null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean torchOn = false;
+
+    private void toggleTorch() {
+        if (camera == null) return;
+        try {
+            Camera.Parameters p = camera.getParameters();
+            if (p.getFlashMode() == null) {
+                toastUi("这台设备的相机没有闪光灯控制");
+                return;
+            }
+            torchOn = !torchOn;
+            p.setFlashMode(torchOn ? Camera.Parameters.FLASH_MODE_TORCH
+                    : Camera.Parameters.FLASH_MODE_OFF);
+            camera.setParameters(p);
+            torchBtn.setText(torchOn ? "关手电" : "手电筒");
+        } catch (Throwable t) {
+            toastUi("切换手电筒失败：" + t.getMessage());
+        }
+    }
+
+    private void toastUi(final String msg) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                android.widget.Toast.makeText(ScanActivity.this, msg, android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     @Override
@@ -201,17 +341,17 @@ public class ScanActivity extends Activity
         }
         try {
             Camera.Parameters p = camera.getParameters();
-            // 取一个中等分辨率预览，解码够用且不卡
+            // 分辨率越高，密集一维码的条纹像素越多：优先 1920 宽，太大帧率掉
             List<Camera.Size> sizes = p.getSupportedPreviewSizes();
             Camera.Size best = null;
+            int bestScore = Integer.MAX_VALUE;
             for (Camera.Size s : sizes) {
-                if (s.width >= 960 && s.width <= 1920) {
-                    // 分辨率越高条形码像素越多，识别越稳；优先接近 1920
-                    if (best == null
-                            || Math.abs(s.width - 1920) * 2 + Math.abs(s.height - 1080)
-                            < Math.abs(best.width - 1920) * 2 + Math.abs(best.height - 1080)) {
-                        best = s;
-                    }
+                if (s.width < 640 || s.height < 480) continue;
+                int score = Math.abs(s.width - 1920) + Math.abs(s.height - 1080);
+                if (s.width > 1920) score += (s.width - 1920) / 2;
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = s;
                 }
             }
             if (best == null && sizes.size() > 0) best = sizes.get(sizes.size() / 2);
@@ -311,28 +451,685 @@ public class ScanActivity extends Activity
             finish();
             return;
         }
+        final Bitmap bmp;
         try {
-            android.graphics.Bitmap bmp = android.provider.MediaStore.Images.Media
+            bmp = android.provider.MediaStore.Images.Media
                     .getBitmap(getContentResolver(), pendingPhotoUri);
-            String text = QrUtils.decode(bmp);
-            if (text == null) {
-                android.widget.Toast.makeText(this, "照片里没识别到码", android.widget.Toast.LENGTH_LONG).show();
-                finish();
-                return;
-            }
-            String imgPath = QrUtils.saveBitmap(bmp, new java.io.File(getFilesDir(), "scanimg"));
-            android.content.Intent out = new android.content.Intent();
-            out.putExtra("text", text);
-            out.putExtra("mode", mode);
-            out.putExtra("image", imgPath);
-            out.putExtra("format", "");
-            setResult(RESULT_OK, out);
-            finish();
         } catch (Throwable t) {
             android.widget.Toast.makeText(this, "读取照片失败：" + t.getMessage(), android.widget.Toast.LENGTH_LONG).show();
             finish();
+            return;
+        }
+        if (bmp == null) {
+            android.widget.Toast.makeText(this, "照片读不出来", android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+        final String imgPath = QrUtils.saveBitmap(bmp, new java.io.File(getFilesDir(), "scanimg"));
+        hintView.setText("正在识别照片…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                // 照片按最长边 2000 处理：够细的条纹，又不至于太慢
+                Bitmap work = bmp;
+                if (Math.max(bmp.getWidth(), bmp.getHeight()) > 2000) {
+                    float s = 2000f / Math.max(bmp.getWidth(), bmp.getHeight());
+                    work = Bitmap.createScaledBitmap(bmp,
+                            Math.max(1, (int) (bmp.getWidth() * s)),
+                            Math.max(1, (int) (bmp.getHeight() * s)), true);
+                }
+                final Bitmap src = work;
+                final List<Hit> found = scanPhoto(src);
+                if (found.isEmpty()) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            android.widget.Toast.makeText(ScanActivity.this,
+                                    "照片里没识别到码，靠近一点、让条纹占满画面再拍",
+                                    android.widget.Toast.LENGTH_LONG).show();
+                            finish();
+                        }
+                    });
+                    return;
+                }
+                if (found.size() == 1) {
+                    final Hit h0 = found.get(0);
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            returnResult(h0.result.getText(), fmt(h0.result), imgPath);
+                        }
+                    });
+                    return;
+                }
+                Bitmap shown = src;
+                if (Math.max(src.getWidth(), src.getHeight()) > 1400) {
+                    float s = 1400f / Math.max(src.getWidth(), src.getHeight());
+                    shown = Bitmap.createScaledBitmap(src,
+                            Math.max(1, (int) (src.getWidth() * s)),
+                            Math.max(1, (int) (src.getHeight() * s)), true);
+                }
+                showPicker(shown, found, src.getWidth(), src.getHeight(), true, imgPath);
+            }
+        }).start();
+    }
+
+    // ─────────────── 相机帧回调 ───────────────
+
+    @Override
+    public void onPreviewFrame(byte[] data, Camera cam) {
+        if (decoding || finished || data == null) return;
+        hasFrame = true;
+        long now = System.currentTimeMillis();
+        if (previewWidth <= 0 || previewHeight <= 0) {
+            Camera.Parameters p = cam.getParameters();
+            if (p == null || p.getPreviewSize() == null) return;
+            previewWidth = p.getPreviewSize().width;
+            previewHeight = p.getPreviewSize().height;
+        }
+        if (now < nextFastAt) return;
+        final int w = previewWidth;
+        final int h = previewHeight;
+        final byte[] frame = data.clone();
+        // 一段时间扫不到就加一次「更努力」的扫描（切条 + 放大）
+        final boolean heavy = now >= nextHeavyAt;
+        nextFastAt = now + (heavy ? 320 : 140);
+        if (heavy) nextHeavyAt = now + 1000;
+        decoding = true;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                List<Hit> found = new ArrayList<>();
+                try {
+                    found = heavy ? scanFrameHeavy(frame, w, h) : scanFrameFast(frame, w, h);
+                } catch (Throwable ignored) {
+                }
+                decoding = false;
+                if (found.isEmpty()) {
+                    if (heavy) showRetryHint();
+                    return;
+                }
+                if (finished) return;
+                if (found.size() == 1) {
+                    final Result only = found.get(0).result;
+                    finished = true;
+                    final String imgPath = saveFrameImage(frame, w, h);
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            returnResult(only.getText(), fmt(only), imgPath);
+                        }
+                    });
+                } else {
+                    finished = true;
+                    final String imgPath = saveFrameImage(frame, w, h);
+                    final List<Hit> list = found;
+                    final Bitmap snap = frameToBitmap(frame, w, h, 1200);
+                    // 相机帧转正向后的画面尺寸：宽 = 帧高，高 = 帧宽
+                    showPicker(snap, list, h, w, false, imgPath);
+                }
+            }
+        }).start();
+    }
+
+    private int retryHintCount = 0;
+
+    private void showRetryHint() {
+        retryHintCount++;
+        if (retryHintCount % 3 != 0) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (finished) return;
+                hintView.setText(scanMode == MODE_1D
+                        ? "还没认出来：让条形码横着、占满宽度，或点一下画面对焦"
+                        : "还没认出来：靠近一点，或点一下画面对焦；太细的条码用「拍照识别」");
+            }
+        });
+    }
+
+    // ─────────────── 解码 ───────────────
+
+    /** 一个命中：结果 + 它在「正向画面」里的范围 */
+    private static class Hit {
+        final Result result;
+        final RectF box;
+
+        Hit(Result r, RectF b) {
+            result = r;
+            box = b;
         }
     }
+
+    private static String fmt(Result r) {
+        return r.getBarcodeFormat() == null ? "" : r.getBarcodeFormat().name();
+    }
+
+    private boolean wantQr() {
+        return scanMode == MODE_QR || scanMode == MODE_BOTH;
+    }
+
+    private boolean want1d() {
+        return scanMode == MODE_1D || scanMode == MODE_BOTH;
+    }
+
+    private Map<DecodeHintType, Object> hintsQr() {
+        Map<DecodeHintType, Object> h = new HashMap<>();
+        h.put(DecodeHintType.CHARACTER_SET, "UTF-8");
+        h.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+        List<BarcodeFormat> f = new ArrayList<>();
+        f.add(BarcodeFormat.QR_CODE);
+        h.put(DecodeHintType.POSSIBLE_FORMATS, f);
+        return h;
+    }
+
+    private Map<DecodeHintType, Object> hints1d() {
+        Map<DecodeHintType, Object> h = new HashMap<>();
+        h.put(DecodeHintType.CHARACTER_SET, "UTF-8");
+        h.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+        List<BarcodeFormat> f = new ArrayList<>();
+        f.add(BarcodeFormat.CODE_128);
+        f.add(BarcodeFormat.CODE_39);
+        f.add(BarcodeFormat.CODE_93);
+        f.add(BarcodeFormat.ITF);
+        f.add(BarcodeFormat.EAN_13);
+        f.add(BarcodeFormat.EAN_8);
+        f.add(BarcodeFormat.UPC_A);
+        f.add(BarcodeFormat.UPC_E);
+        f.add(BarcodeFormat.CODABAR);
+        f.add(BarcodeFormat.RSS_14);
+        f.add(BarcodeFormat.RSS_EXPANDED);
+        h.put(DecodeHintType.POSSIBLE_FORMATS, f);
+        return h;
+    }
+
+    /** 快扫：整幅帧（二维码多码 + 一维码整幅一遍） */
+    private List<Hit> scanFrameFast(byte[] frame, int w, int h) {
+        List<Hit> out = new ArrayList<>();
+        PlanarYUVLuminanceSource full =
+                new PlanarYUVLuminanceSource(frame, w, h, 0, 0, w, h, false);
+        if (wantQr()) addQrHits(out, full, h, h, w, true);
+        if (want1d()) {
+            LuminanceSource up = rotateCW(full);   // 竖屏帧转正向：宽 = 帧高，高 = 帧宽
+            add1dHit(out, up, new RectF(0, 0, up.getWidth(), up.getHeight()), 1f, hints1d());
+        }
+        return merge(out);
+    }
+
+    /** 加强扫：切 12 条横带，1 倍与 2 倍各扫一遍 */
+    private List<Hit> scanFrameHeavy(byte[] frame, int w, int h) {
+        List<Hit> out = new ArrayList<>();
+        PlanarYUVLuminanceSource full =
+                new PlanarYUVLuminanceSource(frame, w, h, 0, 0, w, h, false);
+        if (wantQr()) addQrHits(out, full, h, h, w, true);
+        if (want1d()) {
+            LuminanceSource up = rotateCW(full);
+            scanBands(out, up, 12, true);
+        }
+        return merge(out);
+    }
+
+    /** 照片：本身就是正向，直接整幅 + 切条放大扫 */
+    private List<Hit> scanPhoto(Bitmap bmp) {
+        List<Hit> out = new ArrayList<>();
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        int[] px = new int[w * h];
+        bmp.getPixels(px, 0, w, 0, 0, w, h);
+        byte[] gray = new byte[w * h];
+        for (int i = 0; i < px.length; i++) {
+            int p = px[i];
+            gray[i] = (byte) ((((p >> 16) & 255) * 306 + ((p >> 8) & 255) * 601
+                    + (p & 255) * 117) >> 10);
+        }
+        LuminanceSource full = new PlanarYUVLuminanceSource(gray, w, h, 0, 0, w, h, false);
+        if (wantQr()) addQrHits(out, full, h, w, h, false);
+        if (want1d()) {
+            Map<DecodeHintType, Object> hint = hints1d();
+            add1dHit(out, full, new RectF(0, 0, w, h), 1f, hint);
+            scanBands(out, full, 12, false);
+            if (merge(out).size() < 2) {
+                // 条带上认不出时才上 2 倍放大，省一半时间
+                scanBands(out, full, 12, true);
+            }
+        }
+        return merge(out);
+    }
+
+    /** 二维码：src 是相机帧/照片原始方向；convert=true 时把点换算到顺时针转 90° 后的正向 */
+    private void addQrHits(List<Hit> out, LuminanceSource src, int srcH,
+                           int upW, int upH, boolean convert) {
+        Result[] rs = null;
+        try {
+            BinaryBitmap bb = new BinaryBitmap(new HybridBinarizer(src));
+            rs = new com.google.zxing.multi.qrcode.QRCodeMultiReader()
+                    .decodeMultiple(bb, hintsQr());
+        } catch (Throwable ignored) {
+        }
+        if (rs == null) return;
+        for (Result r : rs) {
+            if (r == null || r.getText() == null || r.getText().length() == 0) continue;
+            RectF box = new RectF();
+            ResultPoint[] pts = r.getResultPoints();
+            if (pts == null || pts.length == 0) {
+                box.set(0, 0, upW, upH);
+            } else {
+                float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE;
+                float maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+                for (ResultPoint p : pts) {
+                    if (p == null) continue;
+                    float ux, uy;
+                    if (convert) {
+                        ux = srcH - 1 - p.getY();
+                        uy = p.getX();
+                    } else {
+                        ux = p.getX();
+                        uy = p.getY();
+                    }
+                    minX = Math.min(minX, ux);
+                    minY = Math.min(minY, uy);
+                    maxX = Math.max(maxX, ux);
+                    maxY = Math.max(maxY, uy);
+                }
+                if (minX == Float.MAX_VALUE) {
+                    box.set(0, 0, upW, upH);
+                } else {
+                    box.set(minX, minY, maxX, maxY);
+                    // 多码读器常常只给两个点，框会缩成一条细线：按两点距离扩成方块
+                    float bw = box.width(), bh2 = box.height();
+                    if (pts.length < 3 || Math.min(bw, bh2) < Math.max(bw, bh2) * 0.35f) {
+                        float side = Math.max(160f, Math.max(bw, bh2) * 1.25f);
+                        float cx = box.centerX(), cy2 = box.centerY();
+                        box.set(cx - side / 2f, cy2 - side / 2f, cx + side / 2f, cy2 + side / 2f);
+                    }
+                }
+            }
+            out.add(new Hit(r, box));
+        }
+    }
+
+    /** 把正向画面切成 bands 条横带逐条扫，可叠加 2 倍双线性放大 */
+    private void scanBands(List<Hit> out, LuminanceSource up, int bands, boolean upscale2) {
+        int W = up.getWidth(), H = up.getHeight();
+        if (W <= 0 || H <= 0) return;
+        int bh = Math.max(48, H / bands);
+        Map<DecodeHintType, Object> hint = hints1d();
+        for (int i = 0; i < bands; i++) {
+            int top = i * bh;
+            if (top + bh > H) top = Math.max(0, H - bh);
+            int bhNow = Math.min(bh, H - top);
+            if (bhNow <= 8) break;
+            RectF region = new RectF(0, top, W, top + bhNow);
+            LuminanceSource strip = crop(up, 0, top, W, bhNow);
+            add1dHit(out, strip, region, 1f, hint);
+            if (upscale2) add1dHit(out, upscale(strip, 2), region, 2f, hint);
+            if (top + bhNow >= H) break;
+        }
+    }
+
+    /** 一维码解码（只用一维码读器），命中则按 region/scale 换算回正向坐标 */
+    private void add1dHit(List<Hit> out, LuminanceSource src, RectF region, float scale,
+                          Map<DecodeHintType, Object> hint) {
+        Result r = null;
+        try {
+            r = new com.google.zxing.oned.MultiFormatOneDReader(hint)
+                    .decode(new BinaryBitmap(new HybridBinarizer(src)), hint);
+        } catch (Throwable ignored) {
+        }
+        if (r == null) {
+            try {
+                r = new com.google.zxing.oned.MultiFormatOneDReader(hint)
+                        .decode(new BinaryBitmap(new GlobalHistogramBinarizer(src)), hint);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (r == null || r.getText() == null || r.getText().length() == 0) return;
+        out.add(new Hit(r, box1d(r, region, scale)));
+    }
+
+    /** 一维码只有两端点，纵向给一个合理高度，便于框选看到 */
+    private static RectF box1d(Result r, RectF region, float scale) {
+        RectF box = new RectF(region);
+        ResultPoint[] pts = r.getResultPoints();
+        if (pts == null || pts.length < 2 || pts[0] == null || pts[1] == null) return box;
+        float x1 = region.left + pts[0].getX() / scale;
+        float y1 = region.top + pts[0].getY() / scale;
+        float x2 = region.left + pts[pts.length - 1].getX() / scale;
+        float y2 = region.top + pts[pts.length - 1].getY() / scale;
+        float left = Math.min(x1, x2), right = Math.max(x1, x2);
+        float cy = (y1 + y2) / 2f;
+        float hh = Math.min(region.height(), 170f);
+        box.set(left, cy - hh / 2f, right, cy + hh / 2f);
+        return box;
+    }
+
+    /** 同一内容合并（多帧/多条带命中同一个码时并一下框） */
+    private static List<Hit> merge(List<Hit> in) {
+        List<Hit> out = new ArrayList<>();
+        Map<String, Hit> byText = new HashMap<>();
+        for (Hit h : in) {
+            String t = h.result.getText();
+            if (t == null || t.length() == 0) continue;
+            Hit old = byText.get(t);
+            if (old == null) {
+                byText.put(t, h);
+                out.add(h);
+            } else {
+                old.box.union(h.box);
+            }
+        }
+        return out;
+    }
+
+    /** 90° 顺时针转：dst(x2,y2) = src(x = y2, y = h-1-x2) */
+    private static LuminanceSource rotateCW(LuminanceSource src) {
+        int w = src.getWidth(), h = src.getHeight();
+        byte[] in = src.getMatrix();
+        byte[] out = new byte[w * h];
+        for (int y2 = 0; y2 < w; y2++) {
+            int base = y2 * h;
+            for (int x2 = 0; x2 < h; x2++) {
+                out[base + x2] = in[(h - 1 - x2) * w + y2];
+            }
+        }
+        return new PlanarYUVLuminanceSource(out, h, w, 0, 0, h, w, false);
+    }
+
+    private static LuminanceSource crop(LuminanceSource src, int left, int top, int w, int h) {
+        int sw = src.getWidth();
+        byte[] in = src.getMatrix();
+        byte[] out = new byte[w * h];
+        for (int y = 0; y < h; y++) {
+            System.arraycopy(in, (top + y) * sw + left, out, y * w, w);
+        }
+        return new PlanarYUVLuminanceSource(out, w, h, 0, 0, w, h, false);
+    }
+
+    /** 双线性放大：细条纹放大后一维码读得出来（最近邻反而更差） */
+    private static LuminanceSource upscale(LuminanceSource src, int f) {
+        int w = src.getWidth(), h = src.getHeight();
+        int nw = w * f, nh = h * f;
+        byte[] out = new byte[nw * nh];
+        byte[] in = src.getMatrix();
+        for (int ny = 0; ny < nh; ny++) {
+            float sy = (ny + 0.5f) / f - 0.5f;
+            int y0 = (int) Math.floor(sy);
+            float fy = sy - y0;
+            int r0 = Math.max(0, Math.min(h - 1, y0)) * w;
+            int r1 = Math.max(0, Math.min(h - 1, y0 + 1)) * w;
+            int base = ny * nw;
+            for (int nx = 0; nx < nw; nx++) {
+                float sx = (nx + 0.5f) / f - 0.5f;
+                int x0 = (int) Math.floor(sx);
+                float fx = sx - x0;
+                int i0 = Math.max(0, Math.min(w - 1, x0));
+                int i1 = Math.max(0, Math.min(w - 1, x0 + 1));
+                float v = (in[r0 + i0] & 255) * (1 - fx) + (in[r0 + i1] & 255) * fx;
+                float u = (in[r1 + i0] & 255) * (1 - fx) + (in[r1 + i1] & 255) * fx;
+                out[base + nx] = (byte) Math.round(v * (1 - fy) + u * fy);
+            }
+        }
+        return new PlanarYUVLuminanceSource(out, nw, nh, 0, 0, nw, nh, false);
+    }
+
+    // ─────────────── 结果 ───────────────
+
+    /** 保存当前帧的缩略图（在后台线程调用） */
+    private String saveFrameImage(byte[] frame, int w, int h) {
+        try {
+            java.io.File dir = new java.io.File(getFilesDir(), "scanimg");
+            return QrUtils.saveFrame(frame, w, h, dir);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void returnResult(String text, String format, String imgPath) {
+        Intent out = new Intent();
+        out.putExtra("text", text);
+        out.putExtra("format", format);
+        out.putExtra("mode", mode);
+        out.putExtra("image", imgPath);
+        setResult(RESULT_OK, out);
+        finish();
+    }
+
+    /**
+     * 冻结画面 + 把每个码框出来，点哪个取哪个。
+     * snap：底图；srcW/srcH：底图对应的正向画面尺寸（框坐标按这个换算）；
+     * photoMode：底图是照片（「重新扫」直接退出），否则是相机帧（重新扫恢复取景）。
+     */
+    private void showPicker(final Bitmap snap, final List<Hit> list,
+                            final int srcW, final int srcH,
+                            final boolean photoMode, final String imgPath) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (snap == null) {
+                    chooseResult(list, imgPath);
+                    return;
+                }
+                pickLayer.removeAllViews();
+                pickLayer.setVisibility(View.VISIBLE);
+                hintView.setText("画面里有 " + list.size() + " 个码，点框选中的一个");
+                torchBtn.setVisibility(View.GONE);
+
+                final PickView pv = new PickView(snap, list, srcW, srcH);
+                pv.onPicked = new OnPicked() {
+                    @Override
+                    public void picked(int index) {
+                        Result r = list.get(index).result;
+                        returnResult(r.getText(), fmt(r), imgPath);
+                    }
+                };
+                pickLayer.addView(pv, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                TextView again = new TextView(ScanActivity.this);
+                again.setText("重新扫");
+                again.setTextColor(Color.WHITE);
+                again.setTextSize(14);
+                again.setGravity(Gravity.CENTER);
+                again.setBackgroundColor(0x99000000);
+                again.setPadding(dp(18), dp(12), dp(18), dp(12));
+                again.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        pickLayer.removeAllViews();
+                        pickLayer.setVisibility(View.GONE);
+                        torchBtn.setVisibility(View.VISIBLE);
+                        hintView.setText(defaultHint());
+                        if (photoMode) {
+                            finish();
+                            return;
+                        }
+                        finished = false;
+                        nextFastAt = 0;
+                        nextHeavyAt = System.currentTimeMillis() + 700;
+                        if (camera == null) openCamera();
+                    }
+                });
+                FrameLayout.LayoutParams alp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                alp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                alp.bottomMargin = dp(96);
+                pickLayer.addView(again, alp);
+            }
+        });
+    }
+
+    /** 兜底：框选图没造出来时用列表选 */
+    private void chooseResult(final List<Hit> list, final String imgPath) {
+        String[] labels = new String[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            String t = list.get(i).result.getText();
+            if (t.length() > 40) t = t.substring(0, 40) + "…";
+            labels[i] = (i + 1) + ".  " + t;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("画面里有 " + list.size() + " 个码，选一个")
+                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        Result r = list.get(which).result;
+                        returnResult(r.getText(), fmt(r), imgPath);
+                    }
+                })
+                .setNegativeButton("重新扫", null)
+                .show();
+    }
+
+    // ─────────────── 冻结帧 → Bitmap ───────────────
+
+    /** NV21 帧转「正向」灰度位图（与预览一致，顺时针 90°），最长边约 maxSide */
+    private static Bitmap frameToBitmap(byte[] nv21, int w, int h, int maxSide) {
+        try {
+            int dw = h, dh = w;                 // 转 90° 后：宽 = 帧高，高 = 帧宽
+            int step = 1;
+            while (Math.max(dw, dh) / step > maxSide) step++;
+            int ow = Math.max(1, dw / step), oh = Math.max(1, dh / step);
+            int[] px = new int[ow * oh];
+            for (int y2 = 0; y2 < oh; y2++) {
+                int fx = y2 * step;              // 源 x
+                for (int x2 = 0; x2 < ow; x2++) {
+                    int fy = h - 1 - x2 * step;  // 源 y
+                    int g = (fx < w && fy >= 0 && fy < h) ? (nv21[fy * w + fx] & 255) : 16;
+                    px[y2 * ow + x2] = 0xFF000000 | (g << 16) | (g << 8) | g;
+                }
+            }
+            return Bitmap.createBitmap(px, ow, oh, Bitmap.Config.ARGB_8888);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // ─────────────── 框选覆盖层 ───────────────
+
+    /** 框选回调 */
+    interface OnPicked {
+        void picked(int index);
+    }
+
+    /** 冻结画面上把每个码框出来，点框取码 */
+    private class PickView extends View {
+        OnPicked onPicked;
+        private final Bitmap bmp;
+        private final List<Hit> hits;
+        private final List<RectF> boxes = new ArrayList<RectF>();   // 正向画面坐标
+        private final Paint imgPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF dest = new RectF();
+        private float drawScale = 1f;
+        private final int srcW, srcH;
+
+        PickView(Bitmap bmp, List<Hit> hits, int srcW, int srcH) {
+            super(ScanActivity.this);
+            this.bmp = bmp;
+            this.hits = hits;
+            this.srcW = Math.max(1, srcW);
+            this.srcH = Math.max(1, srcH);
+            boxPaint.setStyle(Paint.Style.STROKE);
+            boxPaint.setStrokeWidth(dp(2.5f));
+            boxPaint.setColor(0xFF2F6BFF);
+            textPaint.setTextSize(dp(13));
+            textPaint.setColor(Color.WHITE);
+            textPaint.setFakeBoldText(true);
+            maskPaint.setColor(0x33000000);
+            setBackgroundColor(Color.BLACK);
+            buildBoxes();
+        }
+
+        private void buildBoxes() {
+            float kx = bmp.getWidth() / (float) srcW;
+            float ky = bmp.getHeight() / (float) srcH;
+            for (Hit h : hits) {
+                RectF b = h.box;
+                float l = b.left * kx, r = b.right * kx;
+                float t = b.top * ky, bt = b.bottom * ky;
+                l = Math.max(0, Math.min(bmp.getWidth() - 2, l));
+                r = Math.max(l + 2, Math.min(bmp.getWidth(), r));
+                t = Math.max(0, Math.min(bmp.getHeight() - 2, t));
+                bt = Math.max(t + 2, Math.min(bmp.getHeight(), bt));
+                float minH = dp(34);
+                if (bt - t < minH) {
+                    float cy = (t + bt) / 2f;
+                    t = Math.max(0, cy - minH / 2);
+                    bt = Math.min(bmp.getHeight(), t + minH);
+                }
+                float padX = dp(5), padY = dp(5);
+                boxes.add(new RectF(l - padX, t - padY, r + padX, bt + padY));
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int vw = getWidth(), vh = getHeight();
+            if (vw == 0 || vh == 0) return;
+            float s = Math.min(vw / (float) bmp.getWidth(), vh / (float) bmp.getHeight());
+            float dw = bmp.getWidth() * s, dh = bmp.getHeight() * s;
+            float left = (vw - dw) / 2f, top = (vh - dh) / 2f;
+            dest.set(left, top, left + dw, top + dh);
+            drawScale = s;
+
+            canvas.drawBitmap(bmp, null, dest, imgPaint);
+            canvas.drawRect(0, 0, vw, top, maskPaint);
+            canvas.drawRect(0, top + dh, vw, vh, maskPaint);
+
+            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setColor(0xFF2F6BFF);
+            for (int i = 0; i < boxes.size(); i++) {
+                RectF b = boxes.get(i);
+                RectF d = new RectF(dest.left + b.left * s, dest.top + b.top * s,
+                        dest.left + b.right * s, dest.top + b.bottom * s);
+                canvas.drawRoundRect(d, dp(9), dp(9), boxPaint);
+                float cx = d.left + dp(14), cy = d.top + dp(14);
+                canvas.drawCircle(cx, cy, dp(12), fill);
+                textPaint.setTextAlign(Paint.Align.CENTER);
+                canvas.drawText(String.valueOf(i + 1), cx, cy + dp(4.5f), textPaint);
+            }
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            canvas.drawText("点框选中的一个码 · 共 " + hits.size() + " 个",
+                    vw / 2f, vh - dp(150), textPaint);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (e.getAction() != MotionEvent.ACTION_UP) return true;
+            if (drawScale <= 0) return true;
+            float bx = (e.getX() - dest.left) / drawScale;
+            float by = (e.getY() - dest.top) / drawScale;
+            int best = -1;
+            float bestArea = Float.MAX_VALUE;
+            for (int i = 0; i < boxes.size(); i++) {
+                RectF b = boxes.get(i);
+                if (b.contains(bx, by)) {
+                    float area = b.width() * b.height();
+                    if (area < bestArea) {
+                        bestArea = area;
+                        best = i;
+                    }
+                }
+            }
+            if (best < 0) {
+                // 没点中框：取中心最近的那个
+                float bestD = Float.MAX_VALUE;
+                for (int i = 0; i < boxes.size(); i++) {
+                    RectF b = boxes.get(i);
+                    float dx = b.centerX() - bx, dy = b.centerY() - by;
+                    float dd = dx * dx + dy * dy;
+                    if (dd < bestD) {
+                        bestD = dd;
+                        best = i;
+                    }
+                }
+            }
+            if (best >= 0 && onPicked != null) onPicked.picked(best);
+            return true;
+        }
+    }
+
+    // ─────────────── 对焦循环 / 生命周期 ───────────────
 
     private android.os.Handler focusHandler;
     private Runnable focusTask;
@@ -385,203 +1182,6 @@ public class ScanActivity extends Activity
         }
     }
 
-    private int previewWidth = 0;
-    private int previewHeight = 0;
-    private long lastDecodeAt = 0;
-
-    @Override
-    public void onPreviewFrame(byte[] data, Camera cam) {
-        if (decoding || finished || data == null) return;
-        hasFrame = true;
-        long now = System.currentTimeMillis();
-        if (now - lastDecodeAt < 120) return;
-        lastDecodeAt = now;
-        if (previewWidth <= 0 || previewHeight <= 0) {
-            Camera.Parameters p = cam.getParameters();
-            if (p == null || p.getPreviewSize() == null) return;
-            previewWidth = p.getPreviewSize().width;
-            previewHeight = p.getPreviewSize().height;
-        }
-        final int w = previewWidth;
-        final int h = previewHeight;
-        final byte[] frame = data.clone();
-        decoding = true;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                java.util.List<Result> found = new java.util.ArrayList<>();
-                try {
-                    PlanarYUVLuminanceSource full =
-                            new PlanarYUVLuminanceSource(frame, w, h, 0, 0, w, h, false);
-                    // 中央区域（横向整幅、纵向中间 60%）优先，条形码通常在这里
-                    int ch = (int) (h * 0.6);
-                    int ct = (h - ch) / 2;
-                    PlanarYUVLuminanceSource center =
-                            new PlanarYUVLuminanceSource(frame, w, h, 0, ct, w, ch, false);
-
-                    found = attempt(center);
-                    if (found.isEmpty()) found = attempt(center.rotateCounterClockwise());
-                    if (found.isEmpty()) found = attempt(full);
-                    if (found.isEmpty()) found = attempt(full.rotateCounterClockwise());
-                    if (found.isEmpty()) found = attempt(full.rotateCounterClockwise().rotateCounterClockwise());
-                } catch (Throwable ignored) {
-                }
-                decoding = false;
-                if (found == null || found.isEmpty() || finished) return;
-
-                if (found.size() == 1) {
-                    final Result only = found.get(0);
-                    finished = true;
-                    saveFrameImage(frame, w, h);
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            returnResult(only.getText(),
-                                    only.getBarcodeFormat() == null ? "" : only.getBarcodeFormat().name());
-                        }
-                    });
-                } else {
-                    finished = true;
-                    saveFrameImage(frame, w, h);
-                    final java.util.List<Result> list = found;
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            chooseResult(list);
-                        }
-                    });
-                }
-            }
-        }).start();
-    }
-
-    private String savedImagePath = null;
-
-    /** 保存当前帧的缩略图（在后台线程调用） */
-    private void saveFrameImage(byte[] frame, int w, int h) {
-        try {
-            java.io.File dir = new java.io.File(getFilesDir(), "scanimg");
-            savedImagePath = QrUtils.saveFrame(frame, w, h, dir);
-        } catch (Throwable ignored) {
-            savedImagePath = null;
-        }
-    }
-
-    private void returnResult(String text, String format) {
-        Intent out = new Intent();
-        out.putExtra("text", text);
-        out.putExtra("format", format);
-        out.putExtra("mode", mode);
-        out.putExtra("image", savedImagePath);
-        setResult(RESULT_OK, out);
-        finish();
-    }
-
-    /** 画面里有多个码时让用户选一个 */
-    private void chooseResult(final java.util.List<Result> list) {
-        String[] labels = new String[list.size()];
-        for (int i = 0; i < list.size(); i++) {
-            String t = list.get(i).getText();
-            String f = list.get(i).getBarcodeFormat() == null ? "" : list.get(i).getBarcodeFormat().name();
-            if (t.length() > 40) t = t.substring(0, 40) + "…";
-            labels[i] = (i + 1) + ".  " + t + (f.length() > 0 ? "\n" + f : "");
-        }
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("画面里有 " + list.size() + " 个码，选一个")
-                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface d, int which) {
-                        Result r = list.get(which);
-                        returnResult(r.getText(),
-                                r.getBarcodeFormat() == null ? "" : r.getBarcodeFormat().name());
-                    }
-                })
-                .setNegativeButton("重新扫", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface d, int w) {
-                        finished = false;
-                    }
-                })
-                .show();
-    }
-
-    /** 一帧里可能包含多个码，返回全部结果（去重） */
-    private java.util.List<Result> scanSource(com.google.zxing.LuminanceSource source) {
-        java.util.List<Result> out = new java.util.ArrayList<>();
-        BinaryBitmap bb = new BinaryBitmap(new HybridBinarizer(source));
-        boolean wantBarcode = "barcode".equals(mode) || "both".equals(mode);
-        boolean wantQr = "qr".equals(mode) || "both".equals(mode);
-
-        Map<com.google.zxing.DecodeHintType, Object> hints = new HashMap<>();
-        hints.put(com.google.zxing.DecodeHintType.CHARACTER_SET, "UTF-8");
-        hints.put(com.google.zxing.DecodeHintType.TRY_HARDER, Boolean.TRUE);
-        java.util.List<com.google.zxing.BarcodeFormat> formats = new java.util.ArrayList<>();
-        if (wantBarcode) {
-            formats.add(com.google.zxing.BarcodeFormat.EAN_13);
-            formats.add(com.google.zxing.BarcodeFormat.EAN_8);
-            formats.add(com.google.zxing.BarcodeFormat.UPC_A);
-            formats.add(com.google.zxing.BarcodeFormat.UPC_E);
-            formats.add(com.google.zxing.BarcodeFormat.CODE_128);
-            formats.add(com.google.zxing.BarcodeFormat.CODE_39);
-            formats.add(com.google.zxing.BarcodeFormat.CODE_93);
-            formats.add(com.google.zxing.BarcodeFormat.ITF);
-            formats.add(com.google.zxing.BarcodeFormat.CODABAR);
-        }
-        if (wantQr) {
-            formats.add(com.google.zxing.BarcodeFormat.QR_CODE);
-            formats.add(com.google.zxing.BarcodeFormat.DATA_MATRIX);
-            formats.add(com.google.zxing.BarcodeFormat.AZTEC);
-        }
-        hints.put(com.google.zxing.DecodeHintType.POSSIBLE_FORMATS, formats);
-
-        if (wantQr) {
-            try {
-                Result[] rs = new com.google.zxing.multi.qrcode.QRCodeMultiReader()
-                        .decodeMultiple(bb, hints);
-                if (rs != null) java.util.Collections.addAll(out, rs);
-            } catch (Throwable ignored) {
-            }
-        }
-        if (wantBarcode && out.isEmpty()) {
-            try {
-                Result[] rs = new com.google.zxing.multi.GenericMultipleBarcodeReader(
-                        new com.google.zxing.oned.MultiFormatOneDReader(hints))
-                        .decodeMultiple(bb, hints);
-                if (rs != null) java.util.Collections.addAll(out, rs);
-            } catch (Throwable ignored) {
-            }
-        }
-        if (out.isEmpty()) {
-            try {
-                Result r = new MultiFormatReader().decode(bb, hints);
-                if (r != null) out.add(r);
-            } catch (Throwable ignored) {
-            }
-        }
-        // 去重（同一内容只留一条）
-        java.util.List<Result> uniq = new java.util.ArrayList<>();
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        for (Result r : out) {
-            if (r == null || r.getText() == null) continue;
-            if (seen.add(r.getText())) uniq.add(r);
-        }
-        return uniq;
-    }
-
-    private java.util.List<Result> attempt(com.google.zxing.LuminanceSource source) {
-        java.util.List<Result> out = new java.util.ArrayList<>();
-        try {
-            out = scanSource(source);
-        } catch (Throwable ignored) {
-        }
-        return out;
-    }
-
-    private String decodeSource(com.google.zxing.LuminanceSource source) {
-        java.util.List<Result> list = scanSource(source);
-        return list.isEmpty() ? null : list.get(0).getText();
-    }
-
     @Override
     protected void onPause() {
         super.onPause();
@@ -592,6 +1192,7 @@ public class ScanActivity extends Activity
     protected void onResume() {
         super.onResume();
         finished = false;
+        nextFastAt = 0;
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
                 && surfaceReady() && camera == null) {
             openCamera();
